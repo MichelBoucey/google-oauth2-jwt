@@ -1,3 +1,5 @@
+{-# LANGUAGE CPP #-}
+
 -- | Create a signed JWT needed to make the access token request
 -- to gain access to Google APIs for server to server applications.
 --
@@ -17,12 +19,12 @@ module Network.Google.OAuth2.JWT
 
     ) where
 
-import           Codec.Crypto.RSA.Pure
 import           Control.Monad              (unless)
+import           Crypto.Hash.Algorithms     (SHA256 (..))
+import           Crypto.PubKey.RSA.Types    (PrivateKey (..), PublicKey (..))
 import qualified Data.ByteString            as B
 import           Data.ByteString.Base64.URL (encode)
 import           Data.ByteString.Char8      (unpack)
-import           Data.ByteString.Lazy       (fromStrict, toStrict)
 import           Data.Maybe                 (fromJust, fromMaybe)
 import qualified Data.Text                  as T
 import           Data.Text.Encoding         (encodeUtf8)
@@ -32,6 +34,12 @@ import           OpenSSL.EVP.PKey           (toKeyPair)
 import           OpenSSL.PEM                (PemPasswordSupply (PwNone),
                                              readPrivateKey)
 import           OpenSSL.RSA
+#if MIN_VERSION_crypton(2,1,9)
+import           Crypto.Hash                (hashWith)
+import           Crypto.PubKey.RSA.PKCS15   (signSaferDigest)
+#else
+import           Crypto.PubKey.RSA.PKCS15   (signSafer)
+#endif
 
 newtype SignedJWT =
   SignedJWT B.ByteString
@@ -68,9 +76,9 @@ fromPEMString s =
         , private_d    = rsaD k
         , private_p    = rsaP k
         , private_q    = rsaQ k
-        , private_dP   = 0
-        , private_dQ   = 0
-        , private_qinv = 0
+        , private_dP   = fromJust (rsaDMP1 k)
+        , private_dQ   = fromJust (rsaDMQ1 k)
+        , private_qinv = fromJust (rsaIQMP k)
         }) . fromJust . toKeyPair
 
 -- | Create the signed JWT ready for transmission
@@ -103,13 +111,16 @@ getSignedJWT iss msub scs mxt pk =
     t <- getUnixTime
     let i = header <> "." <> toB64 ("{\"iss\":\"" <> iss <> "\","
             <> maybe T.empty (\e -> "\"sub\":\"" <> e <> "\",") msub
-            <> "\"scope\":\"" <> T.intercalate " " scs <> "\",\"aud\
-            \\":\"https://www.googleapis.com/oauth2/v4/token\",\"ex\
-            \p\":" <> toT (utSeconds t + CTime xt) <> ",\"iat\":"
+            <> "\"scope\":\"" <> T.intercalate " " scs <> "\","
+            <> "\"aud\":\"https://www.googleapis.com/oauth2/v4/token\","
+            <> "\"exp\":" <> toT (utSeconds t + CTime xt) <> ",\"iat\":"
             <> toT (utSeconds t) <> "}")
-    pure $
-      either
-        (pure $ Left "RSAError")
-        (\s -> pure $ SignedJWT $ i <> "." <> encode (toStrict s))
-        (rsassa_pkcs1_v1_5_sign hashSHA256 pk $ fromStrict i)
+    either
+      (pure $ Left "RSAError")
+      (\s -> pure $ SignedJWT $ i <> "." <> encode s)
+#if MIN_VERSION_crypton(2,1,9)
+      <$> signSaferDigest pk (hashWith SHA256 i)
+#else
+      <$> signSafer (Just SHA256) pk i
+#endif
 
